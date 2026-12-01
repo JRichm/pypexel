@@ -1,17 +1,27 @@
 import os
+import tempfile
 import requests
 from dotenv import load_dotenv
+from pathlib import Path
 from urllib.parse import urljoin
 from typing import Optional, Dict, Any, Union
 
-from .models import Photo, Video, Collection
+from .models import Photo, Video, VideoFile, Collection
 from .utils import (
     parse_photo,
     parse_video,
     parse_collection
 )
 
-load_dotenv()
+
+PathLike = Union[str, os.PathLike]
+
+PHOTO_SIZES = ("original", "large2x", "large", "medium", "small", "portrait", "landscape", "tiny")
+
+# (connect, read) timeouts in seconds. The read timeout applies between chunks, so large
+# downloads are fine as long as data keeps arriving.
+DOWNLOAD_TIMEOUT = (10, 60)
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
 
 class PexelsAPIError(Exception):
@@ -26,13 +36,17 @@ class Pexels:
     VIDEO_BASE_URL = "https://api.pexels.com/videos/"
 
     def __init__(self, api_key: Optional[str] = None):
+        if api_key is None:
+            # Only look in a .env file when no key was passed, so an explicit key has no
+            # side effects on the process environment.
+            load_dotenv()
         self.api_key = api_key or os.getenv("PEXELS_API_KEY")
         if not self.api_key:
             raise ValueError("API key is required. Provide it directly or set PEXELS_API_KEY environment variable.")
-        
+
         self.headers = {
             "Authorization": self.api_key,
-            "User-Agent": "pypexel/0.1.1"
+            "User-Agent": "pypexel/0.2.0"
         }
 
 
@@ -456,40 +470,111 @@ class Pexels:
         return response
     
 
-    def download_video(self, video: Video, quality: str) -> str:
-        """Download a video from a given URL.
-        
+    def download_video(self, video: Video, quality: str, destination: Optional[PathLike] = None) -> Path:
+        """Download the widest file of the requested quality for a video.
+
         Args:
             video (Video): Video object to download
             quality (str): Requested quality: `sd`, `hd`, `uhd`
+            destination (str or PathLike, optional): File path to write, or an existing
+                directory to write `<id>_<quality>.mp4` into. Default: the current directory.
 
         Returns:
-            str: The filepath of the downloaded video, or None if download failed
+            Path: The path of the downloaded video
+
+        Raises:
+            ValueError: If the quality is not available for this video
+            PexelsAPIError: If the download fails (no partial file is left behind)
         """
+        available_qualities = {v.quality for v in video.video_files}
+        if quality not in available_qualities:
+            raise ValueError(f"`{quality}` is not an available quality. Available: {available_qualities}")
 
-        try:
-            available_qualities = set([v.quality for v in video.video_files])
+        quality_videos = [v for v in video.video_files if v.quality == quality]
+        quality_videos.sort(key=lambda v: v.width, reverse=True)
+        selected = quality_videos[0]
 
-            if quality not in available_qualities:
-                raise ValueError(f"`{quality}` is not an available quality. Available: {available_qualities}")
+        default_name = f"{video.id}_{quality}{_video_extension(selected)}"
+        return self.download_video_file(selected, _resolve_destination(destination, default_name))
 
-            quality_videos = [v for v in video.video_files if v.quality == quality]
-            quality_videos.sort(key=lambda v: v.width, reverse=True)
-            selected_video = quality_videos[0]
+    def download_video_file(self, video_file: VideoFile, destination: PathLike) -> Path:
+        """Download one specific file of a video (choose it from `video.video_files`).
 
-            video_id = video.id
+        Use this when you need control over which rendition is downloaded, e.g. the one
+        closest to a target resolution.
 
-            response = requests.get(selected_video.link, stream=True, timeout=30)
-            response.raise_for_status()
+        Args:
+            video_file (VideoFile): The rendition to download
+            destination (str or PathLike): File path to write
 
-            filename = f"{video_id}_{quality}.mp4"
+        Returns:
+            Path: The path of the downloaded file
 
-            with open(filename, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
+        Raises:
+            PexelsAPIError: If the download fails (no partial file is left behind)
+        """
+        if not video_file.link:
+            raise PexelsAPIError(f"Video file {video_file.id} has no download link")
+        return _download(video_file.link, Path(destination), self.headers["User-Agent"])
 
-            return filename
+    def download_photo(self, photo: Photo, size: str = "original", destination: Optional[PathLike] = None) -> Path:
+        """Download a photo in one of the sizes Pexels provides.
 
-        except Exception as e:
-            print(f"Error downloading vide: {str(e)}")
-            return None
+        Args:
+            photo (Photo): Photo object to download
+            size (str, optional): One of `original`, `large2x`, `large`, `medium`, `small`,
+                `portrait`, `landscape`, `tiny` (default: `original`)
+            destination (str or PathLike, optional): File path to write, or an existing
+                directory to write `<id>_<size>.<ext>` into. Default: the current directory.
+
+        Returns:
+            Path: The path of the downloaded photo
+
+        Raises:
+            ValueError: If the size is unknown or not available for this photo
+            PexelsAPIError: If the download fails (no partial file is left behind)
+        """
+        if size not in PHOTO_SIZES:
+            raise ValueError(f"`{size}` is not a photo size. Available: {', '.join(PHOTO_SIZES)}")
+        link = getattr(photo.src, size)
+        if not link:
+            raise ValueError(f"Photo {photo.id} has no `{size}` version")
+
+        extension = Path(link.split("?", 1)[0]).suffix or ".jpg"
+        default_name = f"{photo.id}_{size}{extension}"
+        return _download(link, _resolve_destination(destination, default_name), self.headers["User-Agent"])
+
+
+def _video_extension(video_file: VideoFile) -> str:
+    """`video/mp4` -> `.mp4`; unknown types fall back to `.mp4`."""
+    subtype = video_file.file_type.partition("/")[2]
+    return f".{subtype}" if subtype.isalnum() else ".mp4"
+
+
+def _resolve_destination(destination: Optional[PathLike], default_name: str) -> Path:
+    if destination is None:
+        return Path.cwd() / default_name
+    path = Path(destination)
+    return path / default_name if path.is_dir() else path
+
+
+def _download(url: str, destination: Path, user_agent: str) -> Path:
+    """Stream `url` to `destination` via a temporary file in the same directory, so a failed
+    or interrupted download never leaves a partial file at `destination`."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            # No Authorization header: media links are on Pexels' CDNs, not the API.
+            with requests.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT, headers={"User-Agent": user_agent}) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                    handle.write(chunk)
+        os.replace(tmp_name, destination)
+    except requests.exceptions.RequestException as e:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise PexelsAPIError(f"Download failed: {e}") from e
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return destination
