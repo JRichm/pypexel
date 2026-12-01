@@ -1,7 +1,7 @@
 import os
 import pytest
 import requests
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, MagicMock
 
 from pypexel.pypexel import Pexels, PexelsAPIError
 from pypexel.models import (
@@ -508,3 +508,106 @@ def test_pagination_methods(method_name, endpoint):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+class TestDownloads:
+    @pytest.fixture
+    def pexels(self):
+        return Pexels(api_key="test-key")
+
+    @pytest.fixture
+    def video(self):
+        files = [
+            VideoFile(id=1, quality="hd", file_type="video/mp4", width=1080, height=1920, fps=30.0, link="https://cdn.example/hd-1080.mp4"),
+            VideoFile(id=2, quality="hd", file_type="video/mp4", width=720, height=1280, fps=30.0, link="https://cdn.example/hd-720.mp4"),
+            VideoFile(id=3, quality="sd", file_type="video/mp4", width=360, height=640, fps=30.0, link="https://cdn.example/sd.mp4"),
+        ]
+        return Video(id=42, width=1080, height=1920, url="https://www.pexels.com/video/x-42/", image="", duration=9,
+                     user=User(id=7, name="Jane Doe", url=""), video_files=files, video_pictures=[])
+
+    @pytest.fixture
+    def photo(self):
+        src = PhotoSRC(original="https://images.example/photos/5/p.jpeg", large2x="https://images.example/photos/5/p.jpeg?w=940",
+                       large="", medium="", small="", portrait="", landscape="", tiny="")
+        return Photo(id=5, width=4000, height=6000, url="https://www.pexels.com/photo/x-5/", photographer="Jane Doe",
+                     photographer_url="", photographer_id=7, avg_color="#000000", src=src, alt="A red fox")
+
+    @staticmethod
+    def _response(chunks=(b"abc", b"def"), error=None):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter(chunks)
+        if error is not None:
+            response.raise_for_status.side_effect = error
+        return response
+
+    @patch("pypexel.pypexel.requests.get")
+    def test_download_video_picks_widest_of_quality(self, mock_get, pexels, video, tmp_path):
+        mock_get.return_value = self._response()
+
+        path = pexels.download_video(video, "hd", tmp_path)
+
+        assert path == tmp_path / "42_hd.mp4"
+        assert path.read_bytes() == b"abcdef"
+        assert mock_get.call_args[0][0] == "https://cdn.example/hd-1080.mp4"
+        assert "Authorization" not in mock_get.call_args[1]["headers"]
+
+    def test_download_video_unknown_quality(self, pexels, video):
+        with pytest.raises(ValueError, match="not an available quality"):
+            pexels.download_video(video, "uhd")
+
+    @patch("pypexel.pypexel.requests.get")
+    def test_download_video_file_to_exact_path(self, mock_get, pexels, video, tmp_path):
+        mock_get.return_value = self._response()
+        target = tmp_path / "nested" / "clip.mp4"
+
+        assert pexels.download_video_file(video.video_files[1], target) == target
+        assert target.read_bytes() == b"abcdef"
+        assert mock_get.call_args[0][0] == "https://cdn.example/hd-720.mp4"
+
+    @patch("pypexel.pypexel.requests.get")
+    def test_failed_download_raises_and_leaves_no_file(self, mock_get, pexels, video, tmp_path):
+        mock_get.return_value = self._response(error=requests.exceptions.HTTPError("403 Forbidden"))
+        target = tmp_path / "clip.mp4"
+
+        with pytest.raises(PexelsAPIError, match="Download failed"):
+            pexels.download_video_file(video.video_files[0], target)
+        assert list(tmp_path.iterdir()) == []
+
+    @patch("pypexel.pypexel.requests.get")
+    def test_interrupted_download_leaves_no_file(self, mock_get, pexels, video, tmp_path):
+        def broken():
+            yield b"abc"
+            raise requests.exceptions.ConnectionError("connection reset")
+
+        mock_get.return_value = self._response(chunks=broken())
+
+        with pytest.raises(PexelsAPIError, match="connection reset"):
+            pexels.download_video_file(video.video_files[0], tmp_path / "clip.mp4")
+        assert list(tmp_path.iterdir()) == []
+
+    @patch("pypexel.pypexel.requests.get")
+    def test_download_photo(self, mock_get, pexels, photo, tmp_path):
+        mock_get.return_value = self._response()
+
+        assert pexels.download_photo(photo, destination=tmp_path) == tmp_path / "5_original.jpeg"
+        assert pexels.download_photo(photo, "large2x", tmp_path) == tmp_path / "5_large2x.jpeg"
+        assert mock_get.call_args[0][0] == "https://images.example/photos/5/p.jpeg?w=940"
+
+    def test_download_photo_bad_size(self, pexels, photo):
+        with pytest.raises(ValueError, match="not a photo size"):
+            pexels.download_photo(photo, "huge")
+        with pytest.raises(ValueError, match="no `medium` version"):
+            pexels.download_photo(photo, "medium")
+
+
+class TestDotenv:
+    @patch("pypexel.pypexel.load_dotenv")
+    def test_explicit_key_does_not_load_dotenv(self, mock_load):
+        Pexels(api_key="explicit")
+        mock_load.assert_not_called()
+
+    @patch.dict(os.environ, {"PEXELS_API_KEY": "from-env"})
+    @patch("pypexel.pypexel.load_dotenv")
+    def test_missing_key_loads_dotenv(self, mock_load):
+        assert Pexels().api_key == "from-env"
+        mock_load.assert_called_once()
